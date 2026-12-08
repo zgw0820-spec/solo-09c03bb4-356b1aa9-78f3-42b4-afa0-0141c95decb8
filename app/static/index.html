@@ -27,6 +27,10 @@
   .pill.warn { background:#fff8c5; color:#9a6700; }
   button.primary { background:var(--blue); color:#fff; border:0; padding:10px 26px; border-radius:6px; font-size:15px; cursor:pointer; }
   button.primary:disabled { background:#8c949c; cursor:not-allowed; }
+  button.pagebtn { background:#fff; color:#1f2328; border:1px solid var(--line); padding:5px 12px; border-radius:6px; font-size:13px; cursor:pointer; }
+  button.pagebtn:disabled { color:#8c949c; cursor:not-allowed; }
+  input.pagesize { width:64px; padding:4px 6px; border:1px solid var(--line); border-radius:6px; font-size:13px; }
+  input.jump { width:74px; padding:4px 6px; border:1px solid var(--line); border-radius:6px; font-size:13px; }
   .muted { color:var(--gray); font-size:12px; }
   .reject { border-left:4px solid var(--red); background:#ffebe9; padding:12px 14px; border-radius:6px; font-size:14px; }
   .reason { color:var(--red); }
@@ -34,6 +38,8 @@
   .fileline { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #eaeef2; font-size:13px; }
   .fileline:last-child { border-bottom:0; }
   a.dl { display:inline-block; margin-top:14px; background:var(--green); color:#fff; padding:9px 20px; border-radius:6px; text-decoration:none; font-size:14px; }
+  .pager { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .pager .spacer { flex:1; }
 </style>
 </head>
 <body>
@@ -50,7 +56,7 @@
       <input id="files" type="file" multiple accept=".shp,.shx,.dbf">
     </div>
     <div id="filelist" style="margin-top:12px"></div>
-    <p class="muted" style="margin-top:12px">处理在服务端分块流式进行，内存占用不随记录数增长；作业结果保留 1 小时。</p>
+    <p class="muted" style="margin-top:12px">处理在服务端分块流式进行，内存占用不随记录数增长；缺损清单按原记录号升序分页查询，作业结果保留 1 小时。</p>
   </section>
 
   <section class="card">
@@ -70,6 +76,7 @@
 <script>
 const picked = { shp:null, shx:null, dbf:null };
 const $ = id => document.getElementById(id);
+const state = { job:null, page:1, pageSize:20, total:0, pages:0 };
 
 function refresh() {
   $('filelist').innerHTML = ['shp','shx','dbf'].map(ext => {
@@ -112,7 +119,8 @@ $('go').addEventListener('click', async () => {
   fd.append('shx', picked.shx);
   fd.append('dbf', picked.dbf);
   try {
-    const resp = await fetch('/api/repair', { method:'POST', body: fd });
+    // summary 模式：响应体不含逐条清单，缺损条数再多也不会拖大上传接口响应
+    const resp = await fetch('/api/repair?issues=summary', { method:'POST', body: fd });
     const data = await resp.json();
     render(data, resp.ok);
   } catch (err) {
@@ -133,27 +141,76 @@ function render(data, ok) {
     return;
   }
   if (!ok) {
-    $('summary').innerHTML = `<div class="reject"><b>请求错误：</b>${JSON.stringify(data.detail || data)}</div>`;
+    $('summary').innerHTML = `<div class="reject"><b>请求错误：</b>${data.reason || JSON.stringify(data.detail || data)}</div>`;
     return;
   }
-  const n = data.issues.length;
+  state.job = data;
+  state.page = 1;
+  const n = data.repaired_count;
   $('summary').innerHTML = `
-    <p><span class="pill ok">修复完成并通过重读自检</span></p>
+    <p><span class="pill ok">修复完成并通过重读自检，ZIP 已打包</span></p>
     <table>
       <tr><th>索引记录总数</th><td>${data.record_count}</td></tr>
       <tr><th>无法恢复、已用 Null Shape 占位</th><td class="${n ? 'reason' : ''}">${n} 条</td></tr>
       <tr><th>输出 .shp / .shx / .dbf</th><td>${data.files.shp_bytes} / ${data.files.shx_bytes} / ${data.files.dbf_bytes} 字节</td></tr>
       <tr><th>ZIP 大小</th><td>${data.files.zip_bytes} 字节</td></tr>
     </table>`;
+  $('download').innerHTML = `<a class="dl" href="${data.download_url}">下载修复后三件套 ZIP（${data.base}.zip）</a>`;
   if (n) {
-    $('issues').innerHTML = `<h2 style="margin-top:18px">不能恢复的原记录号及原因</h2>
-      <table><thead><tr><th style="width:120px">原记录号</th><th>原因</th></tr></thead><tbody>` +
-      data.issues.map(it => `<tr><td><b>${it.record_number}</b></td><td class="reason">${it.reason}</td></tr>`).join('') +
-      `</tbody></table>`;
+    $('issues').innerHTML = `
+      <h2 style="margin-top:18px">不能恢复的原记录号及原因 <span class="pill bad">缺损 ${n} 条</span></h2>
+      <div class="pager">
+        <span class="muted">每页</span>
+        <input class="pagesize" id="pageSize" type="number" min="1" max="200" value="${state.pageSize}">
+        <span class="muted">条</span>
+        <button class="pagebtn" id="prev">上一页</button>
+        <span id="pageInfo" class="muted"></span>
+        <button class="pagebtn" id="next">下一页</button>
+        <span class="spacer"></span>
+        <span class="muted">跳至</span>
+        <input class="jump" id="jump" type="number" min="1">
+        <span class="muted">页</span>
+        <button class="pagebtn" id="jumpGo">跳转</button>
+      </div>
+      <table><thead><tr><th style="width:120px">原记录号</th><th>原因</th></tr></thead>
+      <tbody id="issueBody"></tbody></table>`;
+    $('prev').addEventListener('click', () => loadPage(state.page - 1));
+    $('next').addEventListener('click', () => loadPage(state.page + 1));
+    $('jumpGo').addEventListener('click', () => loadPage(parseInt($('jump').value, 10) || 1));
+    $('pageSize').addEventListener('change', () => {
+      state.pageSize = Math.min(200, Math.max(1, parseInt($('pageSize').value, 10) || 20));
+      $('pageSize').value = state.pageSize;
+      loadPage(1);
+    });
+    loadPage(1);
   } else {
     $('issues').innerHTML = `<p style="margin-top:14px"><span class="pill ok">全部记录完好</span> <span class="muted">无需占位，仍重新生成索引并核对偏移。</span></p>`;
   }
-  $('download').innerHTML = `<a class="dl" href="${data.download_url}">下载修复后三件套 ZIP（${data.base}.zip）</a>`;
+}
+
+async function loadPage(page) {
+  if (!state.job) return;
+  $('status').textContent = '正在读取缺损清单…';
+  try {
+    const url = `${state.job.issues_url}?page=${page}&page_size=${state.pageSize}`;
+    const resp = await fetch(url);
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || '读取失败');
+    state.page = data.page;
+    state.total = data.total;
+    state.pages = data.pages;
+    $('issueBody').innerHTML = data.issues.map(it =>
+      `<tr><td><b>${it.record_number}</b></td><td class="reason">${it.reason}</td></tr>`).join('');
+    $('pageInfo').textContent = `第 ${data.page} / ${data.pages} 页（共 ${data.total} 条）`;
+    $('prev').disabled = !data.has_prev;
+    $('next').disabled = !data.has_next;
+    $('jump').value = data.page;
+  } catch (err) {
+    $('status').textContent = '读取缺损清单失败：' + err;
+  } finally {
+    if (!state.job) $('status').textContent = '';
+    else setTimeout(() => { $('status').textContent = ''; }, 300);
+  }
 }
 </script>
 </body>

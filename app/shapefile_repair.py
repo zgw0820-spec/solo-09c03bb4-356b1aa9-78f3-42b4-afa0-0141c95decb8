@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass, field
-from typing import BinaryIO
+from dataclasses import dataclass
+from typing import BinaryIO, Iterator
 
 SHP_MAGIC = 9994
 SHP_VERSION = 1000
@@ -39,11 +40,34 @@ class RecordIssue:
 @dataclass
 class RepairResult:
     record_count: int
-    issues: list[RecordIssue] = field(default_factory=list)
+    issue_count: int = 0
+    # 问题清单落盘（JSON Lines，按原记录号升序），不随缺损条数占用内存
+    issues_path: str = ""
     shp_size: int = 0
     shx_size: int = 0
     dbf_size: int = 0
+    zip_size: int = 0
     verified: bool = False
+
+    def iter_issues(self, *, offset: int = 0, limit: int | None = None) -> Iterator[dict]:
+        """按原记录号升序流式读取问题清单。"""
+        if offset < 0:
+            offset = 0
+        with open(self.issues_path, "r", encoding="utf-8") as f:
+            index = 0
+            emitted = 0
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if index < offset:
+                    index += 1
+                    continue
+                if limit is not None and emitted >= limit:
+                    break
+                index += 1
+                emitted += 1
+                yield json.loads(line)
 
 
 def _read_exact(f: BinaryIO, n: int, what: str) -> bytes:
@@ -257,8 +281,15 @@ def _verify_repair(shp_path: str, shx_path: str, dbf_path: str,
 
 
 def repair_shapefile(shp_path: str, shx_path: str, dbf_path: str,
-                     out_shp: str, out_shx: str, out_dbf: str) -> RepairResult:
-    """执行流式修复并写出三件套，返回逐记录问题清单与自检结果。"""
+                     out_shp: str, out_shx: str, out_dbf: str,
+                     issues_path: str | None = None) -> RepairResult:
+    """执行流式修复并写出三件套，返回逐记录问题清单与自检结果。
+
+    `issues_path` 指定问题清单（JSON Lines）落盘位置；缺省时写在输出目录下
+    `<out_shp>.issues.jsonl`。清单按原记录号升序逐条追加，全程不驻留内存。
+    """
+    if issues_path is None:
+        issues_path = out_shp + ".issues.jsonl"
     # 1. 校验索引（魔数、版本、长度、条目顺序/重叠/越界）
     record_count = _validate_index(shx_path)
     # 2. 校验属性表并核对行数
@@ -284,13 +315,15 @@ def repair_shapefile(shp_path: str, shx_path: str, dbf_path: str,
             )
         # 物理长度与头声明不一致通常意味着尾部截断；按索引逐条修复即可处理，不在此拒绝
 
-        with open(shx_path, "rb") as shx_in, open(out_shp, "wb") as shp_out, open(out_shx, "wb") as shx_out:
+        issue_count = 0
+        with open(issues_path, "w", encoding="utf-8") as issues_out, \
+                open(shx_path, "rb") as shx_in, open(out_shp, "wb") as shp_out, \
+                open(out_shx, "wb") as shx_out:
             # 输出头：原头复制，文件长度稍后回填
             shp_out.write(shp_header)
             shx_header = shx_in.read(100)  # 索引头原样（魔数/版本/类型一致已校验）
             shx_out.write(shx_header)
 
-            issues: list[RecordIssue] = []
             out_offset_bytes = 100
 
             for i in range(record_count):
@@ -354,7 +387,10 @@ def repair_shapefile(shp_path: str, shx_path: str, dbf_path: str,
                         _drain(shp_in, min(8 + content_bytes, shp_disk_size - rec_start))
                     shp_out.write(_null_record(i + 1))
                     out_len_words = 2
-                    issues.append(RecordIssue(i + 1, reason))
+                    issue_count += 1
+                    issues_out.write(json.dumps(
+                        {"record_number": i + 1, "reason": reason}, ensure_ascii=False
+                    ) + "\n")
                 else:
                     shp_in.seek(rec_start)
                     _stream_copy(shp_in, shp_out, 8 + content_bytes)
@@ -381,7 +417,8 @@ def repair_shapefile(shp_path: str, shx_path: str, dbf_path: str,
 
     return RepairResult(
         record_count=record_count,
-        issues=issues,
+        issue_count=issue_count,
+        issues_path=issues_path,
         shp_size=shp_size,
         shx_size=shx_size,
         dbf_size=dbf_size,

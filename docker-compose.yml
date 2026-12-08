@@ -6,7 +6,7 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      repair_jobs:/data/jobs
+      - repair_jobs:/data/jobs
     environment:
       REPAIR_JOB_DIR: /data/jobs
     restart: unless-stopped

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+import json
 import struct
 import sys
 import zipfile
@@ -74,7 +75,7 @@ def _read_records(shp_path: str):
 def test_good_case_passes_through(tmp_path):
     result, out = _run("good", tmp_path)
     assert result.record_count == 6
-    assert result.issues == []
+    assert list(result.iter_issues()) == []
     assert result.verified is True
     records = _read_records(str(out / "wells.shp"))
     assert [r[0] for r in records] == [1, 2, 3, 4, 5, 6]
@@ -92,9 +93,10 @@ def test_good_case_passes_through(tmp_path):
 def test_middle_bad_record_becomes_null_and_later_points_kept(tmp_path):
     result, out = _run("middle_bad", tmp_path)
     assert result.record_count == 6
-    assert len(result.issues) == 1
-    assert result.issues[0].record_number == 3
-    assert "长度" in result.issues[0].reason or "类型" in result.issues[0].reason
+    issues = list(result.iter_issues())
+    assert len(issues) == 1
+    assert issues[0]["record_number"] == 3
+    assert "长度" in issues[0]["reason"] or "类型" in issues[0]["reason"]
     records = _read_records(str(out / "wells.shp"))
     assert [r[0] for r in records] == [1, 2, 3, 4, 5, 6]
     # 第 3 条变成 Null（类型 0，内容 2 字）
@@ -112,9 +114,9 @@ def test_middle_bad_record_becomes_null_and_later_points_kept(tmp_path):
 def test_tail_truncation_fills_nulls_but_keeps_leading_good_points(tmp_path):
     result, out = _run("tail_truncated", tmp_path)
     assert result.record_count == 6
-    numbers = sorted(i.record_number for i in result.issues)
+    numbers = sorted(i["record_number"] for i in result.iter_issues())
     assert numbers == [5, 6]
-    assert all("截断" in i.reason for i in result.issues)
+    assert all("截断" in i["reason"] for i in result.iter_issues())
     records = _read_records(str(out / "wells.shp"))
     assert records[4] == (5, 2, 0) and records[5] == (6, 2, 0)
     assert records[0][2] == 1 and records[3][2] == 1
@@ -219,7 +221,7 @@ def test_partial_middle_record_is_nulled_while_survivors_kept(tmp_path):
         str(damaged), str(good / "wells.shx"), str(good / "wells.dbf"),
         str(out / "wells.shp"), str(out / "wells.shx"), str(out / "wells.dbf"),
     )
-    assert sorted(i.record_number for i in result.issues) == [4, 5, 6]
+    assert sorted(i["record_number"] for i in result.iter_issues()) == [4, 5, 6]
     records = _read_records(str(out / "wells.shp"))
     assert records[:3] == [(1, 10, 1), (2, 10, 1), (3, 10, 1)]
     assert all(r[2] == 0 for r in records[3:])
@@ -256,7 +258,7 @@ def test_point_m_layer_is_supported(tmp_path):
         str(out / "w.shp"), str(out / "w.shx"), str(out / "w.dbf"),
     )
     assert result.record_count == 4
-    assert [i.record_number for i in result.issues] == [2]
+    assert [i["record_number"] for i in result.iter_issues()] == [2]
     records = _read_records(str(out / "w.shp"))
     assert [r[2] for r in records] == [21, 0, 21, 21]
     assert records[0][1] == 14 and records[1][1] == 2
@@ -303,7 +305,7 @@ def test_constant_memory_on_large_layer(tmp_path):
     )
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert result.record_count == n and result.issues == []
+    assert result.record_count == n and list(result.iter_issues()) == []
     # 30000 条 × 28 字节 ≈ 840 KiB；流式实现峰值应远低于该值（留出解释器余量，阈值 4 MiB）
     assert peak < 4 * 1024 * 1024, f"峰值内存 {peak} 字节，疑似随记录数增长"
     assert _read_records(str(out / "wells.shp"))[-1] == (n, 10, 1)
@@ -344,3 +346,73 @@ def test_http_full_flow_good_and_bad():
     assert bad.status_code == 422
     body = bad.json()
     assert body["rejected"] is True and "魔数" in body["reason"]
+
+
+def _upload(client, case: str, query: str = ""):
+    d = SAMPLES / case
+    with open(d / "wells.shp", "rb") as a, open(d / "wells.shx", "rb") as b, \
+            open(d / "wells.dbf", "rb") as c:
+        return client.post(
+            "/api/repair" + query,
+            files={"shp": ("wells.shp", a, "application/octet-stream"),
+                   "shx": ("wells.shx", b, "application/octet-stream"),
+                   "dbf": ("wells.dbf", c, "application/octet-stream")},
+        )
+
+
+def test_http_paginated_issues_and_jump_for_large_truncation():
+    """小样例：994 条缺损，分页/跳页按原记录号升序，旧接口仍返回完整数组。"""
+    client = TestClient(app)
+    resp = _upload(client, "small_1000", "?issues=summary")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["record_count"] == 1000
+    assert data["repaired_count"] == 994
+    assert data["verified"] is True
+
+    # 缺损总数在网页可见（summary 响应即可拿到），翻页从第 7 条起
+    p1 = client.get(data["issues_url"], params={"page": 1, "page_size": 50}).json()
+    assert p1["total"] == 994 and p1["pages"] == 20
+    assert [it["record_number"] for it in p1["issues"]] == list(range(7, 57))
+    assert p1["has_prev"] is False and p1["has_next"] is True
+
+    p2 = client.get(data["issues_url"], params={"page": 2, "page_size": 50}).json()
+    assert [it["record_number"] for it in p2["issues"]] == list(range(57, 107))
+    assert p2["has_prev"] is True
+
+    # 直接跳页
+    last = client.get(data["issues_url"], params={"page": 20, "page_size": 50}).json()
+    assert [it["record_number"] for it in last["issues"]] == list(range(957, 1001))
+    assert last["has_next"] is False
+
+    # 页码越界不报错，返回空页并保留总数
+    over = client.get(data["issues_url"], params={"page": 999, "page_size": 50}).json()
+    assert over["total"] == 994 and over["issues"] == []
+
+    # 旧接口兼容：默认返回完整 issues 数组（按原记录号升序）
+    full = _upload(client, "small_1000")
+    assert full.status_code == 200
+    body = json.loads(full.content)
+    assert body["ok"] is True and body["verified"] is True
+    assert len(body["issues"]) == 994
+    assert [it["record_number"] for it in body["issues"]] == list(range(7, 1001))
+    assert body["download_url"].endswith("/download?base=wells")
+
+
+def test_http_rejected_job_does_not_expose_list_or_download():
+    client = TestClient(app)
+    bad = _upload(client, "bad_magic", "?issues=summary")
+    assert bad.status_code == 422
+    assert bad.json()["rejected"] is True
+    # 失败作业没有 job_id；伪造一个不存在的作业也不能拿到清单/下载
+    assert client.get("/api/jobs/" + "0" * 36 + "/issues").status_code == 404
+
+
+def test_issues_and_download_closed_until_job_ready():
+    """作业未写好成功元数据（自检/打包失败）时，清单与下载都不开放。"""
+    client = TestClient(app)
+    job_id = "11111111-2222-3333-4444-555555555555"
+    for url in (f"/api/jobs/{job_id}/issues", f"/api/jobs/{job_id}", f"/api/jobs/{job_id}/download?base=wells"):
+        resp = client.get(url)
+        assert resp.status_code in (404, 409), url
+

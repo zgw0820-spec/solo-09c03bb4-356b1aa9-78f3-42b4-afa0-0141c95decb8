@@ -1,10 +1,12 @@
-"""生成修复页所需的四组样例 Point Shapefile（纯标准库实现）。
+"""生成修复页所需的样例 Point Shapefile（纯标准库实现）。
 
 样例目录（samples/）：
   good/            完好点图层，6 个雨水井点，含一条已删除标记的属性行
   middle_bad/      第 3 点几何损坏（形状类型被改写、长度不符），其余好点
   tail_truncated/  最后 2 条几何记录被截断，索引与属性表完好
   bad_magic/       .shp 与 .shx 文件头魔数被破坏（应拒绝导出）
+  small_1000/      索引 1,000 条、属性 1,000 条，几何仅剩前 6 条（994 条占位）
+  large_250000/    索引 250,000 条、属性 250,000 条，几何仅剩前 6 条（249,994 条占位）
 
 另生成两个仅供测试的拒绝场景（tests 用）：
   bad_overlap/     索引条目重叠/倒序
@@ -92,6 +94,45 @@ def _build_dbf(path: str, rows: list[tuple[str, str, str]], deleted: set[int]) -
         f.write(b"\x1A")
 
 
+def _build_dbf_stream(path: str, n: int) -> None:
+    """写 n 行同一表结构的 dBASE III 表，逐行缓冲输出（常量内存）。"""
+    fields = [
+        _dbf_field("WELL_ID", "C", 10),
+        _dbf_field("ROAD", "C", 20),
+        _dbf_field("STATUS", "C", 10),
+    ]
+    header_len = 32 + 32 * len(fields) + 1
+    record_len = 1 + 10 + 20 + 10
+    header = bytearray()
+    header += bytes([0x03])
+    header += bytes([126, 12, 8])  # 最后更新 YY/MM/DD（2026-12-08）
+    header += struct.pack("<I", n)
+    header += struct.pack("<HH", header_len, record_len)
+    header += b"\x00" * 20
+    for fdesc in fields:
+        header += fdesc
+    header += b"\x0D"
+    assert len(header) == header_len
+
+    with open(path, "wb") as f:
+        f.write(header)
+        buf = bytearray()
+        for i in range(n):
+            road = f"龙泉路{i + 1}号井".encode("gbk", errors="replace")[:20].ljust(20, b" ")
+            wid = f"YS{i + 1:06d}".encode("ascii").ljust(10, b" ")
+            status = "在役".encode("gbk").ljust(10, b" ")
+            buf += b" " + wid + road + status
+            if len(buf) >= 64 * 1024:
+                f.write(buf)
+                buf.clear()
+        if buf:
+            f.write(buf)
+        f.write(b"\x1A")
+    # 头声明与物理长度自检
+    size = os.path.getsize(path)
+    assert size == header_len + n * record_len + 1, (size, header_len, n, record_len)
+
+
 def _build_good(base_dir: str) -> None:
     """写一套完好的三件套。"""
     records = [_point_record(i + 1, x, y) for i, (_, x, y) in enumerate(WELLS)]
@@ -172,6 +213,39 @@ def _build_dbf_truncated(good_dir: str, dst_dir: str) -> None:
         f.truncate(os.path.getsize(p) - 40)
 
 
+def _build_truncated_layer(dst_dir: str, n_records: int, keep: int = 6) -> None:
+    """生成 n 条索引/属性、但几何只保留前 keep 条的三件套（尾部大面积缺损）。
+
+    索引与属性表完整；.shp 物理上只剩前 keep 条记录，文件头仍声明全量长度。
+    这样修复时第 keep+1 条起均被判为“起点已超出 .shp 物理结尾”并占 Null。
+    逐条缓冲写出，生成 25 万条样例也不会把整表读进内存。
+    """
+    xs = [121.4737 + i * 1e-4 for i in range(n_records)]
+    ys = [31.2304 + (i % 97) * 1e-4 for i in range(n_records)]
+    bbox = (min(xs), min(ys), max(xs), max(ys))
+
+    with open(os.path.join(dst_dir, "wells.shp"), "wb") as f:
+        # 头声明全量长度（与实际物理长度不符，正是尾部截断的典型形态）
+        f.write(_main_header(50 + n_records * 14, SHAPE_POINT, bbox))
+        for i in range(keep):
+            f.write(_point_record(i + 1, xs[i], ys[i]))
+
+    with open(os.path.join(dst_dir, "wells.shx"), "wb") as f:
+        f.write(_main_header(50 + n_records * 4, SHAPE_POINT, bbox))
+        offset = 50
+        # 每条点记录 28 字节 = 14 字；索引始终登记 10 字内容长度
+        buf = bytearray()
+        for _ in range(n_records):
+            buf += struct.pack(">ii", offset, 10)
+            offset += 14
+            if len(buf) >= 64 * 1024:
+                f.write(buf)
+                buf.clear()
+        f.write(buf)
+
+    _build_dbf_stream(os.path.join(dst_dir, "wells.dbf"), n_records)
+
+
 def generate_all(root: str) -> dict[str, str]:
     if os.path.isdir(root):
         shutil.rmtree(root)
@@ -182,6 +256,8 @@ def generate_all(root: str) -> dict[str, str]:
         "bad_magic": "魔数错误样例（.shp/.shx 头魔数被破坏）",
         "bad_overlap": "索引重叠样例（第 4 条索引倒序，仅供测试）",
         "dbf_truncated": "属性表截断样例（仅供测试）",
+        "small_1000": "小样例：索引/属性各 1,000 条，几何仅剩前 6 条",
+        "large_250000": "大样例：索引/属性各 250,000 条，几何仅剩前 6 条",
     }
     for name in dirs:
         os.makedirs(os.path.join(root, name), exist_ok=True)
@@ -192,6 +268,8 @@ def generate_all(root: str) -> dict[str, str]:
     _build_bad_magic(good_dir, os.path.join(root, "bad_magic"))
     _build_bad_overlap(good_dir, os.path.join(root, "bad_overlap"))
     _build_dbf_truncated(good_dir, os.path.join(root, "dbf_truncated"))
+    _build_truncated_layer(os.path.join(root, "small_1000"), 1_000)
+    _build_truncated_layer(os.path.join(root, "large_250000"), 250_000)
     return dirs
 
 
